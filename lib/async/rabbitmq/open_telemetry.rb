@@ -40,9 +40,12 @@ module Async
     #
     # [messaging.client.sent.messages]        counter. One per answer from the
     #                                         broker, with error.type when it
-    #                                         was not an ack.
+    #                                         was not an ack; from a publisher
+    #                                         without confirms, one per message
+    #                                         handed to the connection.
     # [messaging.client.operation.duration]   histogram, seconds, from
     #                                         #submit to the broker's answer.
+    #                                         Not recorded without confirms.
     # [messaging.client.consumed.messages]    counter.
     # [messaging.process.duration]            histogram, seconds, of the
     #                                         block or handler.
@@ -278,6 +281,12 @@ module Async
           pending = @status == :pending
           super
           OpenTelemetry.answered(self, @otel_started, nil) if pending
+        end
+
+        def sent!
+          pending = @status == :pending
+          super
+          OpenTelemetry.answered(self, nil, nil) if pending
         end
 
         def rearm!(...)

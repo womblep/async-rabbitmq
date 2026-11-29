@@ -121,6 +121,16 @@ RSpec.describe "Async::RabbitMQ::OpenTelemetry", :integration do
         expect(points("messaging.client.operation.duration").sum(&:count)).to eq(4)
       end
     end
+
+    it "counts what a publisher without confirms hands over, with no duration" do
+      with_client do |client, _|
+        client.queue("work")
+        client.publisher(confirms: false) { |publisher| 3.times { publisher.publish("x", routing_key: "work") } }
+
+        expect(total("messaging.client.sent.messages")).to eq(3)
+        expect(points("messaging.client.operation.duration").sum(&:count)).to eq(0)
+      end
+    end
   end
 
   describe "consuming" do

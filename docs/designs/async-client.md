@@ -83,6 +83,19 @@ Each message is an `Outcome` held in a hash keyed by its confirm tag, in the ord
 - A returned message carries no delivery tag, so a mandatory publish adds an
   `x-async-rabbitmq-publish-id` header and the return is matched by that.
 
+With `confirms: false` the channel is never put in confirm mode and nothing goes in the hash.
+`submit` takes the same gate, so order is kept, writes the message and marks the outcome `:sent`.
+A write that fails part way counts as sent. With no confirms there is no one to tell of a channel the broker closes, so that is logged
+as a warning. `mandatory` and `resend` are refused: a return is only matched to its outcome
+through the confirm that follows it, and without confirms nothing is known to be unanswered.
+
+`no_connection: :raise`, with or without confirms, makes the wait for a channel raise
+`ConnectionError` when the client is not connected, as Bunny does. When the client is connected
+and only the channel is missing (the broker closed it and the keeper is opening another) it
+waits, looking at the client again every 100 ms in case the connection goes meanwhile. A lost
+connection also fails the outcomes not yet written, which would otherwise wait for the next
+channel. `resend` is refused with it, since resending is waiting for the next connection.
+
 **Consumer.** Deliveries are pushed onto a queue by the delegate and pulled off by `each`, in the
 caller's fiber. The broker's prefetch bounds the queue. A `Message` holds the channel it arrived
 on, and is stale once that channel has closed: settling it does nothing, and one still in the queue

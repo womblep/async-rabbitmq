@@ -473,6 +473,178 @@ RSpec.describe Async::RabbitMQ::Publisher, :integration do
     end
   end
 
+  describe "with confirms: false" do
+    it "returns as soon as the message is handed over, with an outcome that is already sent" do
+      with_client do |client, _|
+        orders    = client.queue("orders")
+        publisher = client.publisher(confirms: false)
+
+        expect(publisher.publish("first", routing_key: "orders", content_type: "text/plain")).to be true
+        outcome = publisher.submit("second", routing_key: "orders")
+        expect(outcome).to be_sent
+        expect(outcome.status).to eq(:sent)
+        expect(outcome.error).to be_nil
+        expect(outcome.wait).to equal(outcome)
+        expect { outcome.resubmit }.to raise_error(Async::RabbitMQ::Error, /without confirms/)
+        expect(publisher).not_to be_confirms
+        expect(publisher.unconfirmed_count).to eq(0)
+        expect(publisher.inspect).to include("without confirms")
+
+        received = messages_in(client, orders, 2)
+        expect(received.map(&:first)).to eq(%w[first second])
+        expect(received.first.last[:content_type]).to eq("text/plain")
+        expect(received.first.last[:headers]).to have_key(described_class::TIMESTAMP_HEADER)
+      end
+    end
+
+    it "does not put its channel in confirm mode" do
+      with_client do |client, _|
+        # A channel in confirm mode refuses to be made transactional.
+        tx_select = lambda do |publisher|
+          channel = publisher.instance_variable_get(:@channel)
+          channel.call(AMQ::Protocol::Tx::Select.encode(channel.id), AMQ::Protocol::Tx::SelectOk)
+          :accepted
+        rescue Async::RabbitMQ::ChannelError
+          :refused
+        end
+
+        expect(tx_select.call(client.publisher(confirms: false))).to eq(:accepted)
+        expect(tx_select.call(client.publisher)).to eq(:refused)
+      end
+    end
+
+    it "keeps the order in which many fibers submitted" do
+      with_client do |client, _|
+        orders    = client.queue("orders")
+        publisher = client.publisher(confirms: false)
+        500.times { |i| publisher.submit(i.to_s, routing_key: "orders") }
+
+        expect(messages_in(client, orders, 500).map(&:first)).to eq((0...500).map(&:to_s))
+      end
+    end
+
+    it "refuses mandatory and resend, which need confirms" do
+      with_client do |client, _|
+        expect { client.publisher(confirms: false, mandatory: true) }.to raise_error(ArgumentError, /mandatory/)
+        expect { client.publisher(confirms: false, resend: true) }.to raise_error(ArgumentError, /resend/)
+        publisher = client.publisher(confirms: false)
+        expect { publisher.publish("x", routing_key: "q", mandatory: true) }.to raise_error(ArgumentError, /mandatory/)
+      end
+    end
+
+    it "says nothing to the caller when the broker closes its channel, logs it, and waits for the new one" do
+      with_client do |client, _|
+        orders    = client.queue("orders")
+        publisher = client.publisher(confirms: false)
+        warned    = []
+        allow(client.logger).to receive(:warn).and_wrap_original do |original, subject, message, **fields|
+          warned << message if subject.equal?(publisher)
+          original.call(subject, message, **fields)
+        end
+
+        expect(publisher.publish("lost", exchange: "no-such-exchange", routing_key: "k")).to be true
+        wait_for { warned.any? }
+        expect(warned.first).to match(/without confirms/)
+        # The channel is being opened again on a connection that is there:
+        # that is waited for, not raised.
+        expect(publisher.publish("after", routing_key: "orders")).to be true
+        expect(messages_in(client, orders, 1).map(&:first)).to eq(%w[after])
+      end
+    end
+
+    it "waits for a connection while there is none, by default, and sends on the next" do
+      skip "toxiproxy not available" unless toxiproxy_available?
+
+      with_client(port: TOXIPROXY_PORT, endpoint_options: { timeout: 1 }) do |client, _|
+        orders    = client.queue("orders")
+        publisher = client.publisher(confirms: false)
+        expect(publisher.no_connection).to eq(:wait)
+        waiting   = nil
+        toxiproxy_rabbitmq.down do
+          wait_for { !client.connected? }
+          waiting = Async { publisher.submit("held", routing_key: "orders") }
+          sleep 0.3
+          expect(waiting).to be_running
+        end
+
+        expect(waiting.wait).to be_sent
+        expect(messages_in(client, orders, 1).map(&:first)).to eq(%w[held])
+      end
+    end
+
+    it "raises ClosedError once it is closed" do
+      with_client do |client, _|
+        publisher = client.publisher(confirms: false)
+        publisher.close
+        expect { publisher.publish("x", routing_key: "orders") }.to raise_error(Async::RabbitMQ::ClosedError)
+      end
+    end
+  end
+
+describe "with no_connection: :raise" do
+  # Taken down, and the client seen to have noticed.
+  def disconnected(client)
+    toxiproxy_rabbitmq.down do
+      wait_for { !client.connected? }
+      yield
+    end
+  end
+
+  it "raises ConnectionError at once while there is no connection, with confirms or without" do
+    skip "toxiproxy not available" unless toxiproxy_available?
+
+    with_client(port: TOXIPROXY_PORT, endpoint_options: { timeout: 1 }) do |client, _|
+      orders     = client.queue("orders")
+      confirming = client.publisher(no_connection: :raise)
+      forgetting = client.publisher(confirms: false, no_connection: :raise)
+      expect(confirming.no_connection).to eq(:raise)
+      disconnected(client) do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { confirming.publish("x", routing_key: "orders") }
+          .to raise_error(Async::RabbitMQ::ConnectionError, /no_connection: :raise/)
+        expect { forgetting.publish("x", routing_key: "orders") }.to raise_error(Async::RabbitMQ::ConnectionError)
+        expect { forgetting.submit("x", routing_key: "orders") }.to raise_error(Async::RabbitMQ::ConnectionError)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.2
+        expect(confirming.unconfirmed_count).to eq(0)
+      end
+
+      [confirming, forgetting].each do |publisher|
+        wait_for(timeout: 10) do
+          publisher.publish("after", routing_key: "orders")
+        rescue Async::RabbitMQ::ConnectionError
+          false
+        end
+      end
+      expect(messages_in(client, orders, 2).map(&:first)).to eq(%w[after after])
+    end
+  end
+
+  it "fails a message that had not gone out when the connection went, instead of keeping it" do
+    with_client do |client, _|
+      client.queue("orders")
+      publisher = client.publisher(no_connection: :raise)
+      connection = current_connection(client)
+      # Held back as if the broker had publishing blocked.
+      connection.instance_variable_set(:@blocked, "low on memory")
+      waiting = Async { publisher.submit("held", routing_key: "orders") }
+      wait_for { publisher.unconfirmed_count == 1 }
+      sever!(connection)
+
+      expect(waiting.wait).to be_failed
+      expect(waiting.wait.error).to be_a(Async::RabbitMQ::ConnectionError)
+      expect(waiting.wait.error).not_to be_a(Async::RabbitMQ::UnconfirmedError)
+    end
+  end
+
+  it "refuses resend, and values it does not know" do
+    with_client do |client, _|
+      expect { client.publisher(no_connection: :raise, resend: true) }.to raise_error(ArgumentError, /resend/)
+      expect { client.publisher(no_connection: :drop) }.to raise_error(ArgumentError, /no_connection/)
+      expect(client.publisher.no_connection).to eq(:wait)
+    end
+  end
+end
+
   describe "#close" do
     it "waits for the broker to answer for what was sent" do
       with_client do |client, _|

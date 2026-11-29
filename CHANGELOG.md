@@ -14,6 +14,15 @@ All notable changes to this project will be documented in this file.
   while it waits, and `ReturnedError` at once when no queue takes the request. `reply_via:`
   takes only `:queue`; it is where direct reply-to would be chosen. Also on `Cluster` and
   `Exchange`.
+- `Async::RabbitMQ`: publishing without confirms. `client.publisher(exchange, confirms: false)`
+  never puts its channel in confirm mode. `publish` returns, and `submit` returns an outcome that is
+  already `:sent`, once the message has been handed to the connection. A channel the broker
+  closes is logged as a warning. `mandatory` and `resend` need confirms and raise
+  `ArgumentError` without them.
+- `Async::RabbitMQ`: `no_connection: :raise` on a publisher, with or without confirms. A publish
+  made while there is no connection raises `ConnectionError` at once instead of waiting for one,
+  as Bunny does, and a message still waiting to go out when the connection is lost fails instead
+  of going on the next. The default, `:wait`, is unchanged. `resend` is refused with it.
 
 ## [0.10.1] - 2026-11-27
 
