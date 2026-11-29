@@ -27,10 +27,15 @@ module Async
       #   client gave up reconnecting, before the broker answered.
       #
       # A message that was not confirmed can be sent again with #resubmit.
+      #
+      # From a publisher made with +confirms: false+ the outcome is :sent once
+      # the message has been handed to the connection, which is before #submit
+      # returns, and #wait returns at once. Nothing more is ever known of it.
       class Outcome
         attr :exchange, :routing_key
 
-        # :pending, :acked, :nacked, :returned or :failed.
+        # :pending, :acked, :nacked, :returned or :failed; or :sent, from a
+        # publisher without confirms.
         attr :status
 
         # What #wait raises; nil while pending and when acked.
@@ -41,8 +46,8 @@ module Async
         attr :body, :properties, :mandatory, :publish_id
 
         # Internal: the confirm tag the message is waiting under, and whether
-        # it has been handed to the connection under that tag.
-        attr_accessor :tag, :sent
+        # it has been written to the connection under that tag.
+        attr_accessor :tag, :written
 
         def initialize(publisher, body, exchange, routing_key, mandatory, properties, publish_id)
           @publisher   = publisher
@@ -53,7 +58,7 @@ module Async
           @properties  = properties
           @publish_id  = publish_id
           @tag         = nil
-          @sent        = false
+          @written     = false
           @status      = :pending
           @error       = nil
           @promise     = Async::Promise.new
@@ -91,6 +96,7 @@ module Async
         def resubmit
           raise Error, "This message is still waiting for the broker's answer" if @status == :pending
           raise Error, "This message was confirmed; there is nothing to send again" if @status == :acked
+          raise Error, "This message was sent without confirms; nothing is known of it to act on" if @status == :sent
 
           @publisher.resubmit(self)
           self
@@ -102,6 +108,12 @@ module Async
 
         def acked?
           @status == :acked
+        end
+
+        # True for a message from a publisher without confirms, once it has
+        # been handed to the connection.
+        def sent?
+          @status == :sent
         end
 
         def nacked?
@@ -136,6 +148,16 @@ module Async
           @promise.resolve(true)
         end
 
+        # Handed to the connection, by a publisher without confirms. As final
+        # as an ack: nothing more will be heard of the message.
+        def sent!
+          return unless @status == :pending
+
+          @status = :sent
+          @body   = @properties = nil
+          @promise.resolve(true)
+        end
+
         def nack!(error)
           finish(:nacked, error)
         end
@@ -154,7 +176,7 @@ module Async
           @properties = properties
           @publish_id = publish_id
           @tag        = nil
-          @sent       = false
+          @written    = false
           @status     = :pending
           @error      = nil
           @promise    = Async::Promise.new

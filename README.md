@@ -92,7 +92,8 @@ There are four things to know, and the rest follows from them.
   channel to itself, which you never see, and each moves itself to the
   client's next connection when one is lost.
 - **`publish` returns when the broker has taken the message**, and raises if
-  it did not. Publisher confirms are always on.
+  it did not. Publisher confirms are on unless you turn them off for a
+  publisher.
 - **A consumer is pulled from.** `each` hands your block one message at a
   time, and the message settles itself: `message.ack`.
 
@@ -243,6 +244,8 @@ one message. A body is a `String`.
 | `timestamps` | `true` | Stamp each message with when it was published; see [Message age](#message-age) |
 | `max_unconfirmed` | 1000 | Messages sent and not yet answered; a publish beyond that waits |
 | `resend` | `false` | Send unanswered messages again after a lost connection; see below |
+| `confirms` | `true` | Have the broker answer for each message; see [Without confirms](#without-confirms) |
+| `no_connection` | `:wait` | `:raise` to raise `ConnectionError` instead of waiting while there is no connection; see [With no connection](#with-no-connection) |
 
 ### Not waiting: `submit`
 
@@ -256,7 +259,8 @@ outcomes.each(&:wait)        # raises for the first that was not taken
 
 `outcome.wait(timeout: 5)` raises `TimeoutError` if no answer comes in time,
 and can be called again. `outcome.status` is `:pending`, `:acked`, `:nacked`,
-`:returned` or `:failed`, and `outcome.error` is what `wait` would raise.
+`:returned` or `:failed` (or `:sent`, [without confirms](#without-confirms)),
+and `outcome.error` is what `wait` would raise.
 
 ### A message caught by a lost connection
 
@@ -282,7 +286,49 @@ first sent, and fibers waiting in `publish` go on waiting. Use it when
 consumers can stand to see a message twice.
 
 A message published while there is no connection has not been sent at all. It
-waits for the next connection, under either setting.
+waits for the next connection, under either setting, unless the publisher was
+made with [`no_connection: :raise`](#with-no-connection).
+
+### Without confirms
+
+For messages that can be lost, a publisher can skip confirms:
+
+```ruby
+metrics = client.publisher("metrics", confirms: false)
+metrics.publish(sample.to_json, routing_key: "cpu")    # returns once handed over
+```
+
+`publish` returns `true`, and `submit` returns an outcome that is already
+`:sent`, as soon as the message has been handed to the connection. Nothing
+more is ever known of it. A message lost with the connection, or refused by
+the broker, is lost without a word. A channel the broker closes, over an
+exchange that does not exist for example, is logged as a warning, because
+nothing else will say so.
+
+It waits for a connection while there is none, unless made with
+`no_connection: :raise`, and while the broker has publishing blocked.
+`mandatory` and `resend` need confirms and raise `ArgumentError`.
+`max_unconfirmed` does not apply.
+
+### With no connection
+
+By default a publish made while there is no connection waits for one. To be
+told at once instead, as Bunny does:
+
+```ruby
+publisher = client.publisher("events", no_connection: :raise)
+```
+
+- **No connection:** `publish` and `submit` raise `ConnectionError`.
+- **A message still waiting to go out when the connection is lost** fails
+  with the `ConnectionError` instead of going on the next connection.
+- **A message sent and not yet answered for** fails with `UnconfirmedError`,
+  as it does by default.
+- **A channel the broker closed** is opened again on the same connection, and
+  that is waited for.
+
+It works with or without confirms. `resend` waits for the next connection, so
+it raises `ArgumentError` with `no_connection: :raise`.
 
 ### Message age
 
@@ -680,8 +726,8 @@ messaging conventions.
 
 | Metric | Type | |
 |---|---|---|
-| `messaging.client.sent.messages` | counter | One per answer from the broker, with `error.type` when it was not an ack |
-| `messaging.client.operation.duration` | histogram, s | From `submit` to the broker's answer |
+| `messaging.client.sent.messages` | counter | One per answer from the broker, with `error.type` when it was not an ack; without confirms, one per message handed over |
+| `messaging.client.operation.duration` | histogram, s | From `submit` to the broker's answer; not recorded without confirms |
 | `messaging.client.consumed.messages` | counter | With `error.type` when the block or handler raised |
 | `messaging.process.duration` | histogram, s | Time in the block or handler |
 | `async.rabbitmq.message.age` | histogram, s | Publish to delivery, for messages with a timestamp |
@@ -697,9 +743,8 @@ Left out on purpose. The legacy engine has most of them.
 
 - Channels. Each publisher and consumer has its own, out of sight.
 - `basic.get`. Use a consumer.
-- Transactions. Use confirms, which are always on.
+- Transactions. Use confirms.
 - A connection pool. One client serves many fibers.
-- Publishing without confirms.
 - A command-line tool. The `async-rabbitmq` command belongs to the legacy
   engine.
 - Changing credentials on a live client.

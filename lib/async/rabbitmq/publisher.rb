@@ -55,6 +55,32 @@ module Async
     # the ChannelError, with or without +resend+. The publisher opens a new
     # channel and stays usable.
     #
+    # == Without confirms
+    #
+    # A publisher made with +confirms: false+ does not ask the broker to
+    # answer for anything. #publish returns, and #submit returns an outcome
+    # that is already :sent, as soon as the message has been handed to the
+    # connection. Nothing is ever known of it after that: a message lost with
+    # the connection, refused by the broker, or dropped with a channel the
+    # broker closed is lost without a word to the caller. For messages that
+    # can be lost, sent faster than confirms allow.
+    #
+    # It waits for a connection while there is none, as any publisher does
+    # unless made with +no_connection: :raise+, and while the broker has
+    # publishing blocked. +mandatory+ and +resend+ need confirms and are
+    # refused, and +max_unconfirmed+ does not apply.
+    #
+    # == With no connection
+    #
+    # By default a publish made while the client has no connection waits for
+    # one. With +no_connection: :raise+ it raises ConnectionError at once
+    # instead, as Bunny does; so does a message still waiting to go out when
+    # the connection is lost, which then fails with the ConnectionError
+    # instead of going on the next. What had gone out and not been answered
+    # for fails with UnconfirmedError either way. A channel being opened again
+    # on a connection that is there - the broker closed the last one - is
+    # waited for. +resend+ waits for the next connection and is refused.
+    #
     # Options, each the default for every message and overridable per publish:
     #
     # [mandatory]  have the broker send back a message no queue takes, which
@@ -63,7 +89,7 @@ module Async
     #              its return is matched to it; consumers will see it.
     # [persistent] have the broker write the message to disk. Default true.
     #
-    # And three for the publisher alone:
+    # And five for the publisher alone:
     #
     # [timestamps]      stamp each message with when it was published: the
     #                   +timestamp+ property, in seconds, and the
@@ -71,6 +97,10 @@ module Async
     #                   what Message#elapsed reads. Default true. A value the
     #                   caller gives for either is left alone. A message sent
     #                   again keeps the time it was first published.
+    # [confirms]        have the broker answer for each message. Default
+    #                   true; see "Without confirms" above.
+    # [no_connection]   :wait (the default) or :raise; see "With no
+    #                   connection" above.
     # [resend]          send again, on the next connection, what the broker
     #                   had not answered for when one is lost. Default false.
     # [max_unconfirmed] how many messages may be waiting for the broker's
@@ -95,10 +125,25 @@ module Async
       # has been sent.
       CLOSE_TIMEOUT = 5
 
+      NO_CONNECTION = %i[wait raise].freeze
+
       attr :client, :exchange
 
       def initialize(client, exchange = "", mandatory: false, persistent: true, resend: false,
-                     timestamps: true, max_unconfirmed: 1000)
+                     timestamps: true, max_unconfirmed: 1000, confirms: true, no_connection: :wait)
+        unless NO_CONNECTION.include?(no_connection)
+          raise ArgumentError, "no_connection must be :wait or :raise (got #{no_connection.inspect})"
+        end
+        if resend && no_connection == :raise
+          raise ArgumentError, "resend waits for the next connection, so it cannot be used with no_connection: :raise"
+        end
+        unless confirms
+          raise ArgumentError, "mandatory needs confirms: a returned message is reported with its confirm" if mandatory
+          raise ArgumentError, "resend needs confirms: without them nothing is known to be unanswered" if resend
+        end
+
+        @confirms    = confirms ? true : false
+        @no_connection = no_connection
         @timestamps  = timestamps
         @client      = client
         @exchange    = exchange.to_s
@@ -158,6 +203,7 @@ module Async
                  reply_to: nil, expiration: nil, message_id: nil, timestamp: nil, type: nil, user_id: nil,
                  app_id: nil)
         raise ArgumentError, "A message body is a String, not #{body.class}" unless body.is_a?(String)
+        raise ArgumentError, "mandatory needs a publisher with confirms" if mandatory && !@confirms
 
         properties = { delivery_mode: persistent ? 2 : 1 }
         properties[:content_type]     = content_type     if content_type
@@ -193,6 +239,16 @@ module Async
                               publish_id)
         send_message(outcome)
         outcome
+      end
+
+      # :wait or :raise: what a publish does while the client has no
+      # connection.
+      attr :no_connection
+
+      # True if the broker answers for each message; false for a publisher
+      # made with +confirms: false+.
+      def confirms?
+        @confirms
       end
 
       # True if this publisher sends again, by itself, what was unanswered
@@ -232,7 +288,8 @@ module Async
 
       def inspect
         state = @closed ? "closed" : (@channel ? "connected" : "waiting")
-        "#<#{self.class.name} exchange=#{@exchange.inspect} #{state} unconfirmed=#{@unconfirmed.size}>"
+        confirms = @confirms ? " unconfirmed=#{@unconfirmed.size}" : " without confirms"
+        "#<#{self.class.name} exchange=#{@exchange.inspect} #{state}#{confirms}>"
       end
 
       # Internal: Outcome#resubmit. The same message as a new publish, which
@@ -254,7 +311,7 @@ module Async
         rescue Exception => error # rubocop:disable Lint/RescueException
           # Not sent and never will be: it must not be left pending, with
           # nothing to answer it. (Once sent, the broker's answer will come.)
-          unless outcome.sent
+          unless outcome.written
             @unconfirmed.delete(outcome.tag) if outcome.tag && @unconfirmed[outcome.tag].equal?(outcome)
             @returnable.delete(publish_id) if publish_id
             outcome.fail!(error.is_a?(StandardError) ? error : closed_error)
@@ -303,11 +360,20 @@ module Async
 
       def closed(error)
         @channel = nil
+        if !@confirms && error.is_a?(ChannelError) && !@closed
+          # Whatever went out just before was dropped, and with no confirms
+          # there is no one else to say so.
+          @client.logger.warn(self, "The broker closed the channel of a publisher without confirms; messages " \
+                                    "published to #{@exchange.inspect} just before may have been lost",
+                              exception: error)
+        end
         @ready   = Async::Promise.new if @ready.resolved? && !@closed
         if error.is_a?(ChannelError)
           fail_sent(error)
         elsif error.is_a?(ConnectionError) && !@resend
-          fail_sent(UnconfirmedError.new(error))
+          # Under no_connection: :raise a message that had not gone out does
+          # not wait for the next connection either.
+          fail_sent(UnconfirmedError.new(error), unwritten: @no_connection == :raise ? error : nil)
         end
         @lost&.resolve(error)
         @drained&.resolve(true)
@@ -319,6 +385,8 @@ module Async
       # the wire: the write can wait, and a second fiber must not get its
       # message out ahead of a first that already has the earlier tag.
       def send_message(outcome)
+        return send_unconfirmed(outcome) unless @confirms
+
         @gate.acquire do
           wait_for_room
           channel = attached_channel
@@ -336,6 +404,39 @@ module Async
         end
       end
 
+      # For a publisher without confirms: hand the message to the connection
+      # and call it sent. One at a time, so that messages go out in the order
+      # they were submitted.
+      #
+      # A channel that closed while the broker had publishing blocked has not
+      # taken the message, which goes on the next. A connection that fails
+      # during the write may or may not have taken it, and it counts as sent:
+      # that is the bargain.
+      def send_unconfirmed(outcome)
+        @gate.acquire do
+          loop do
+            channel    = attached_channel
+            connection = channel.connection
+            begin
+              connection.wait_unblocked if connection.blocked?
+            rescue Error
+              raise if @closed
+            end
+            # Closed while the broker had publishing blocked: not taken.
+            # Nothing waits between this look and the write.
+            next if channel.closed?
+
+            begin
+              channel.write(encode(channel, outcome))
+            rescue Error
+              raise if @closed
+            end
+            outcome.sent!
+            return
+          end
+        end
+      end
+
       # Hand the message to the connection, waiting first for as long as the
       # broker has publishing blocked. It counts as sent from the moment the
       # connection is given it, and not before: a message still waiting here
@@ -343,7 +444,7 @@ module Async
       def write_message(channel, outcome)
         connection = channel.connection
         connection.wait_unblocked if connection.blocked?
-        outcome.sent = true
+        outcome.written = true
         channel.write(encode(channel, outcome))
       end
 
@@ -363,13 +464,26 @@ module Async
         @drained&.resolve(true) if @unconfirmed.empty?
       end
 
-      # The channel, waiting for one while there is none.
+      # The channel, waiting for one while there is none. Under
+      # +no_connection: :raise+ it raises ConnectionError at once if the client
+      # has no connection, and waits only while the channel is being opened
+      # again on the connection it has: looking again now and then, in case
+      # that connection goes too.
       def attached_channel
         loop do
           raise closed_error if @closed
 
           channel = @channel and return channel
-          @ready.wait
+          if @no_connection == :raise
+            unless @client.connected?
+              raise ConnectionError, "No connection to #{@client.endpoint}, and this publisher does not wait " \
+                                     "for one (no_connection: :raise)"
+            end
+
+            @ready.wait?(timeout: 0.1)
+          else
+            @ready.wait
+          end
         end
       end
 
@@ -390,11 +504,15 @@ module Async
       end
 
       # The channel has closed. Everything sent on it and unanswered fails; a
-      # message that had not gone out yet is kept, to go on the next.
-      def fail_sent(error)
+      # message that had not gone out yet is kept, to go on the next, unless
+      # +unwritten+ is given, which it then fails with.
+      def fail_sent(error, unwritten: nil)
         was, @unconfirmed = @unconfirmed, {}
         was.each_value do |outcome|
-          if !outcome.sent
+          if !outcome.written && unwritten
+            @returnable.delete(outcome.publish_id) if outcome.publish_id
+            outcome.fail!(unwritten)
+          elsif !outcome.written
             @unconfirmed[outcome.tag] = outcome
           else
             @returnable.delete(outcome.publish_id) if outcome.publish_id
@@ -431,7 +549,7 @@ module Async
           channel = nil
           begin
             channel = @client.open_channel(self)
-            channel.call(P::Confirm::Select.encode(channel.id, false), P::Confirm::SelectOk)
+            channel.call(P::Confirm::Select.encode(channel.id, false), P::Confirm::SelectOk) if @confirms
             replay(channel)
           rescue Error => error
             raise if @closed || @client.closed? || @client.failure
@@ -460,7 +578,7 @@ module Async
         @unconfirmed = {}
         @tag         = 0
         taken        = 0
-        pending.each { |outcome| outcome.sent = false }
+        pending.each { |outcome| outcome.written = false }
         pending.each do |outcome|
           taken += 1
           next unless outcome.pending?
