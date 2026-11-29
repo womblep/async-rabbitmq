@@ -39,6 +39,7 @@ end
 - [Queues, exchanges and bindings](#queues-exchanges-and-bindings)
 - [Publishing](#publishing)
 - [Consuming](#consuming)
+- [Request and reply (RPC)](#request-and-reply-rpc)
 - [When the connection is lost](#when-the-connection-is-lost)
 - [A cluster](#a-cluster)
 - [Errors](#errors)
@@ -469,6 +470,66 @@ same name is then declared again after every reconnect.
 In a cluster, let the broker name the queue. A name it chooses is new each
 time, so it cannot collide with the old one.
 
+## Request and reply (RPC)
+
+`client.rpc` asks a question over the broker and waits for the answer.
+
+```ruby
+rpc   = client.rpc("orders")                     # an exchange; none means the default
+reply = rpc.request("ABC-1", routing_key: "order.price", timeout: 5)
+reply.body
+```
+
+`request` publishes the message with a `reply_to` and a `correlation_id`, and
+returns the `Message` that comes back with the same id, already acknowledged.
+Many fibers can ask through one `Rpc` at once, and each waits only for its
+own answer.
+
+Whoever answers uses `message.reply`:
+
+```ruby
+client.consumer("order.price").each do |message|
+  message.reply(price_of(message.body), content_type: "application/json")
+  message.ack
+end
+```
+
+`reply` publishes to the queue the request named, with its `correlation_id`.
+It is sent on the channel the request arrived on and is not confirmed. It
+returns `false` for a stale message, which the broker will deliver again. It
+does not settle the message.
+
+| Option of `client.rpc` | Default | |
+|---|---|---|
+| `timeout` | 30 | Seconds `request` waits, unless given its own; `nil` for no limit |
+| `reply_via` | `:queue` | Where answers come back. `:queue` is the only choice for now |
+| `mandatory` | `true` | A request no queue takes raises `ReturnedError` at once |
+| `persistent` | `false` | Requests are not written to disk |
+
+The other `Publisher` options are accepted too. `request` takes the same
+message properties as `publish`, other than `reply_to` and `correlation_id`.
+
+The answers come back to a queue of the `Rpc`'s own, named by the broker and
+exclusive to its connection. A request carries its timeout as the message's
+`expiration`, so one nobody has picked up by then is dropped by the broker;
+pass `expiration:` to say otherwise.
+
+| `request` raises | When |
+|---|---|
+| `NoReplyError` | No answer came within the timeout |
+| `ReplyLostError` | The connection was lost while the request waited. The reply queue went with it, so the answer can no longer arrive |
+| `ReturnedError` | No queue was bound to take the request |
+| `UnconfirmedError` | The connection was lost before the broker had taken the request |
+| `ClosedError` | The `Rpc` or its client was closed |
+
+After `NoReplyError`, `ReplyLostError` or `UnconfirmedError` the request may
+or may not have been acted on. Asking again is your decision: the client
+never sends a request twice.
+
+After a lost connection the `Rpc` declares a new reply queue on the next one
+and carries on. A request made while there is no connection waits for one,
+within its timeout.
+
 ## When the connection is lost
 
 The client reconnects, with a delay that starts at `reconnect_interval`,
@@ -603,7 +664,8 @@ Everything raised is an `Async::RabbitMQ::Error`.
 | `ConnectTimeoutError`, `AuthenticationError`, `HeartbeatTimeoutError`, `ProtocolError` | Kinds of `ConnectionError` |
 | `ChannelError` | The broker refused a request. Has `code`, `text`, and `not_found?`, `access_refused?`, `resource_locked?`, `precondition_failed?` |
 | `PublishError` | A message was not taken: `NackedError`, `ReturnedError`, `UnconfirmedError` |
-| `ClosedError` | The client, publisher or consumer has been closed |
+| `ClosedError` | The client, publisher, consumer or `Rpc` has been closed |
+| `NoReplyError`, `ReplyLostError` | An `Rpc` request got no answer: in time, or because the connection was lost |
 | `TimeoutError` | A wait ran out of time |
 | `ChannelLimitError` | The connection has no channel left for another publisher or consumer |
 
@@ -703,6 +765,8 @@ Left out on purpose. The legacy engine has most of them.
 - A command-line tool. The `async-rabbitmq` command belongs to the legacy
   engine.
 - Changing credentials on a live client.
+- Direct reply-to (`amq.rabbitmq.reply-to`) for RPC. `client.rpc` uses a reply
+  queue of its own; `reply_via:` is where the other would be chosen.
 
 ## Development
 

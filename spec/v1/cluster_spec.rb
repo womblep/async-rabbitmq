@@ -312,6 +312,23 @@ RSpec.describe Async::RabbitMQ::Cluster, :integration do
     end
   end
 
+  it "makes an Rpc on one node, which another node's consumer can answer" do
+    with_cluster do |cluster, direct, proxied, _|
+      requests = cluster.queue("price")
+      answerer = placed_on(direct) { cluster.consumer(requests) }
+      Async(transient: true) do
+        answerer.each do |message|
+          message.reply("reply to #{message.body}")
+          message.ack
+        end
+      end
+      wait_for { answerer.consumer_tag }
+      rpc = placed_on(proxied) { cluster.rpc }
+
+      expect(rpc.request("x", routing_key: "price", timeout: 5).body).to eq("reply to x")
+    end
+  end
+
   it "closes what was made through it" do
     consumer = publisher = nil
     with_cluster do |cluster, _, _, _|

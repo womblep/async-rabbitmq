@@ -62,6 +62,11 @@ module Async
         @client.publisher(@name, **options, &block)
       end
 
+      # An Rpc to this exchange. See Client#rpc.
+      def rpc(**options, &block)
+        @client.rpc(@name, **options, &block)
+      end
+
       # Delete the exchange, and have the client forget it.
       def delete(if_unused: false)
         @client.delete_exchange(@name, if_unused: if_unused)
