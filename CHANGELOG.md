@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- `Async::RabbitMQ`: request and reply. `client.rpc(exchange)` returns an `Rpc`, whose
+  `request(body, routing_key:, timeout:)` publishes a message and returns the `Message` that
+  answers it. The answers come back to an exclusive queue of the `Rpc`'s own, matched by
+  `correlation_id`. `Message#reply(body)` is how a consumer answers. `request` raises
+  `NoReplyError` when nothing answers in time, `ReplyLostError` when the connection is lost
+  while it waits, and `ReturnedError` at once when no queue takes the request. `reply_via:`
+  takes only `:queue`; it is where direct reply-to would be chosen. Also on `Cluster` and
+  `Exchange`.
+
 ## [0.10.1] - 2026-11-27
 
 ### Fixed

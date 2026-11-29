@@ -71,6 +71,21 @@ module Async
     # is closed, because a late reply could not be told from the next one's.
     class TimeoutError < Error; end
 
+    # Rpc: no reply to a request came within its timeout. The request may or
+    # may not have been acted on.
+    class NoReplyError < Error; end
+
+    # Rpc: the connection was lost while a request waited for its reply. The
+    # queue the reply was to come back to went with the connection, so the
+    # reply can no longer arrive. The request may or may not have been acted
+    # on.
+    class ReplyLostError < Error
+      def initialize(message = "The connection was lost while the request waited for its reply, which can " \
+                               "no longer arrive; the request may or may not have been acted on")
+        super
+      end
+    end
+
     # Every channel id the broker allows on this connection is in use.
     class ChannelLimitError < Error; end
 
