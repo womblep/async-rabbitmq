@@ -52,7 +52,7 @@ end
 
 ```ruby
 # Gemfile
-gem "async-rabbitmq", "~> 0.10"
+gem "async-rabbitmq", "~> 0.11"
 ```
 
 Requires Ruby 3.4+ and RabbitMQ 3.13+ (tested against 4.x). Everything here
@@ -79,7 +79,7 @@ Bundler requires a gem by its name, and `async-rabbitmq` is read as
 which it wants:
 
 ```ruby
-gem "async-rabbitmq", "~> 0.10", require: "async_rabbitmq"
+gem "async-rabbitmq", "~> 0.11", require: "async_rabbitmq"
 ```
 
 ## How it is put together
