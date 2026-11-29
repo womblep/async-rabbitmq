@@ -323,6 +323,20 @@ module Async
         end
       end
 
+      # An Rpc to +exchange+ (an Exchange or its name; the default exchange if
+      # none is given), to ask a question and wait for the answer. With a
+      # block, yields it and closes it afterwards. See Rpc for the options.
+      def rpc(exchange = "", **options)
+        rpc = Rpc.new(self, exchange, **options)
+        return rpc unless block_given?
+
+        begin
+          yield rpc
+        ensure
+          rpc.close
+        end
+      end
+
       # Whether a queue of this name exists on the broker.
       def queue?(name)
         queue_status(name.to_s)

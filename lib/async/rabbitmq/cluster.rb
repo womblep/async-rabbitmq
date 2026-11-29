@@ -178,6 +178,12 @@ module Async
         place.managed_consumer(queue, **movable(options), &block)
       end
 
+      # An Rpc on one of the nodes: its publisher and its reply queue are both
+      # there. See Client#rpc.
+      def rpc(exchange = "", **options, &block)
+        place.rpc(exchange, **options, &block)
+      end
+
       # -----------------------------------------------------------------------
       # Declaring: sent to one node, remembered by all.
       # -----------------------------------------------------------------------

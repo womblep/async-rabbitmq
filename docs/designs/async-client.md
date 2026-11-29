@@ -123,6 +123,25 @@ and re-bound each time it attaches.
 and reused. `run` only moves messages from the consumer to the pool's queue. Stopping cancels the
 consumer, requeues what had not started, waits `drain_timeout` for what had, then stops the rest.
 
+**Rpc.** A `Publisher` and a `Consumer` of a broker-named exclusive queue, joined by a map of
+correlation id to promise. `request` puts its promise in the map, publishes `mandatory` with the
+queue's name in `reply_to`, and waits. A listener task runs the consumer's `each`, acks each
+reply and resolves the promise it is for; a reply with no promise is dropped.
+
+The consumer is made with `on_connection_loss: :end`, so a lost connection returns from `each`.
+The listener then rejects every waiting promise with `ReplyLostError`, since the reply queue went
+with the connection, and runs `each` again, which declares a new queue. Until the consumer has
+attached again, new requests wait on a `ready` promise instead of naming the dead queue. A
+request joins the map without yielding after it last looked at `ready`, so a loss cannot fall
+between the two.
+
+`reply_via:` exists so that direct reply-to can be added without a second public name. That
+needs the publish and a no-ack consume of `amq.rabbitmq.reply-to` on one channel, which the
+separate `Publisher` and `Consumer` here cannot give, so it will be its own implementation
+behind the same `request`. `Message#reply` publishes on the channel the request arrived on,
+unconfirmed: the consumer's channel is the only one a `Message` holds, and a requester that
+gets no reply times out anyway.
+
 ## Cluster
 
 A `Cluster` holds one `Client` per node, all sharing one `Topology`. Placement is the connected

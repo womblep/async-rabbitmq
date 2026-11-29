@@ -146,6 +146,32 @@ module Async
         settle(:reject) { P::Basic::Reject.encode(@channel.id, @method.delivery_tag, requeue) }
       end
 
+      # Answer a request: publish +body+ to the queue the message names in
+      # +reply_to+, carrying its +correlation_id+, which is how Rpc#request
+      # knows the answer for its own. +properties+ are AMQP properties for the
+      # reply (content_type:, headers: and so on).
+      #
+      # The reply is sent on the channel the message arrived on, and is not
+      # confirmed: whoever asked gives up after its timeout if the reply does
+      # not arrive. Returns true if it was sent, and false if the message is
+      # stale, when the broker will deliver the request again. Replying does
+      # not settle the message.
+      def reply(body, **properties)
+        raise ArgumentError, "A reply body is a String, not #{body.class}" unless body.is_a?(String)
+        raise Error, "This message cannot be replied to: it has no reply_to" if reply_to.to_s.empty?
+        return false if @channel.closed?
+
+        properties[:delivery_mode]  ||= 1
+        properties[:correlation_id] ||= correlation_id if correlation_id
+        frames = P::Basic::Publish.encode(@channel.id, body.b, properties, "", reply_to, false, false,
+                                          @channel.connection.frame_max)
+        @channel.write_content(frames.map(&:encode).join)
+        true
+      rescue ClosedError, ConnectionError
+        # The channel went under the write.
+        false
+      end
+
       def inspect
         "#<#{self.class.name} delivery_tag=#{delivery_tag} exchange=#{exchange.inspect} " \
           "routing_key=#{routing_key.inspect} bytes=#{@body.bytesize} settlement=#{@settlement.inspect}>"

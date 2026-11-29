@@ -6,11 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `Async::RabbitMQ`: request and reply. `client.rpc(exchange)` returns an `Rpc`, whose
+  `request(body, routing_key:, timeout:)` publishes a message and returns the `Message` that
+  answers it. The answers come back to an exclusive queue of the `Rpc`'s own, matched by
+  `correlation_id`. `Message#reply(body)` is how a consumer answers. `request` raises
+  `NoReplyError` when nothing answers in time, `ReplyLostError` when the connection is lost
+  while it waits, and `ReturnedError` at once when no queue takes the request. `reply_via:`
+  takes only `:queue`; it is where direct reply-to would be chosen. Also on `Cluster` and
+  `Exchange`.
 - `Async::RabbitMQ`: publishing without confirms. `client.publisher(exchange, confirms: false)`
   never puts its channel in confirm mode. `publish` returns, and `submit` returns an outcome that is
   already `:sent`, once the message has been handed to the connection. A channel the broker
-  closes is logged as a warning.
-  `mandatory` and `resend` need confirms and raise `ArgumentError` without them.
+  closes is logged as a warning. `mandatory` and `resend` need confirms and raise
+  `ArgumentError` without them.
 - `Async::RabbitMQ`: `no_connection: :raise` on a publisher, with or without confirms. A publish
   made while there is no connection raises `ConnectionError` at once instead of waiting for one,
   as Bunny does, and a message still waiting to go out when the connection is lost fails instead
