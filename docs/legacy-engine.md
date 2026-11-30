@@ -11,7 +11,7 @@ of [Bunny](https://github.com/ruby-amqp/bunny) and [Async](https://github.com/so
 
 ```ruby
 # Gemfile
-gem "async-rabbitmq", "~> 0.11", require: "async_rabbitmq"
+gem "async-rabbitmq", "~> 0.12", require: "async_rabbitmq"
 ```
 
 or
