@@ -756,6 +756,70 @@ RSpec.describe "Consumers", :integration do
         end
       end
 
+      it "deletes the queue when it is closed, while the client keeps its connection" do
+        with_client do |client, _|
+          events   = client.exchange("events", :fanout)
+          streams  = Array.new(3) { client.consumer.bind(events) }
+          names    = streams.map(&:queue_name)
+          running  = Async { streams.first.each(&:ack) }
+          wait_for { streams.first.consumer_tag }
+          first    = current_connection(client)
+
+          streams.each(&:close)
+          expect(running.wait).to eq(:closed)
+          names.each { |name| expect(client.queue?(name)).to be false }
+          # Nothing was left to fill from the binding.
+          events.publisher { |publisher| publisher.publish("nobody") }
+          expect(current_connection(client)).to equal(first)
+        end
+      end
+
+      it "deletes a named queue of its own, so that the name can be had again at once" do
+        with_client do |client, _|
+          client.consumer("stream.42", exclusive: true).close
+          expect(client.queue?("stream.42")).to be false
+          again = client.consumer("stream.42", exclusive: true)
+          expect(again.queue_name).to eq("stream.42")
+        end
+      end
+
+      it "deletes the queue on a channel of its own when its own has been closed by the broker" do
+        with_client do |client, _|
+          consumer = client.consumer
+          name     = consumer.queue_name
+          # Refused, which closes the consumer's channel and leaves the queue.
+          expect { consumer.bind("no-such-exchange") }.to raise_error(Async::RabbitMQ::ChannelError)
+          expect(client.queue?(name)).to be true
+
+          consumer.close
+          expect(client.queue?(name)).to be false
+        end
+      end
+
+      it "closes without waiting when the connection has gone, taking the queue with it" do
+        skip "toxiproxy not available" unless toxiproxy_available?
+
+        with_client(port: TOXIPROXY_PORT, endpoint_options: { timeout: 1 }) do |client, _|
+          consumer = client.consumer
+          name     = consumer.queue_name
+          toxiproxy_rabbitmq.down do
+            wait_for { !client.connected? }
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            consumer.close
+            expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.5
+          end
+          wait_for(timeout: 10) { client.connected? }
+          expect(client.queue?(name)).to be false
+        end
+      end
+
+      it "leaves a queue that is not its own alone" do
+        with_client do |client, _|
+          client.queue("work").consumer.close
+          expect(client.queue?("work")).to be true
+        end
+      end
+
       it "keeps the queue between runs on one connection" do
         with_client do |client, _|
           consumer = client.consumer
@@ -1089,6 +1153,9 @@ RSpec.describe "Consumers", :integration do
           consumer.stop if seen.size == 3
         end
         expect(seen).to match_array(%w[e0 e1 e2])
+        name = consumer.queue_name
+        consumer.close
+        expect(client.queue?(name)).to be false
       end
     end
 

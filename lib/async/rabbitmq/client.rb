@@ -337,6 +337,20 @@ module Async
         end
       end
 
+      # A TransientConsumer: a queue of its own, consumed once, and deleted
+      # however that ends. With a block, yields it and closes it afterwards. See
+      # TransientConsumer for the options.
+      def transient_consumer(**options)
+        consumer = TransientConsumer.new(self, **options)
+        return consumer unless block_given?
+
+        begin
+          yield consumer
+        ensure
+          consumer.close
+        end
+      end
+
       # Whether a queue of this name exists on the broker.
       def queue?(name)
         queue_status(name.to_s)

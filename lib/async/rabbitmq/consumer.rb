@@ -37,8 +37,9 @@ module Async
     # == A queue of the consumer's own
     #
     # Given no queue, or +exclusive: true+, the consumer declares a queue
-    # that is its alone - exclusive to its connection, and gone when that
-    # connection goes - and binds it as asked:
+    # that is its alone - exclusive to its connection - and binds it as
+    # asked. #close deletes it; so does the connection going, if that comes
+    # first:
     #
     #   replies = client.consumer(prefetch: 50)
     #   replies.queue_name                       # the name the broker chose
@@ -139,7 +140,7 @@ module Async
       attr :consumer_tag
 
       def initialize(client, queue = nil, prefetch: 100, on_connection_loss: :wait, on_cancel: :end, exclusive: nil,
-                     queue_arguments: {}, arguments: {}, link: nil, relocate: nil)
+                     queue_arguments: {}, arguments: {}, link: nil, relocate: nil, auto_delete: false)
         unless CANCEL_POLICIES.include?(on_cancel)
           raise ArgumentError, "on_cancel must be :end or :resubscribe (got #{on_cancel.inspect})"
         end
@@ -162,6 +163,9 @@ module Async
         @queue_name      = name.empty? ? nil : name
         @exclusive       = exclusive ? true : false
         @queue_arguments = queue_arguments
+        # Internal, for TransientConsumer: declare the consumer's own queue
+        # auto-delete, which suits only a consumer that runs once.
+        @auto_delete     = auto_delete ? true : false
         @arguments       = arguments
         @prefetch        = prefetch
         @on_loss         = on_connection_loss
@@ -207,6 +211,12 @@ module Async
       # True if the queue is the consumer's own.
       def exclusive?
         @exclusive
+      end
+
+      # Internal, for TransientConsumer: true while the connection the
+      # consumer's own queue was declared on is open, so the queue is there.
+      def own_queue_open?
+        @queue_connection&.open? ? true : false
       end
 
       # :wait, :end or :move.
@@ -381,7 +391,8 @@ module Async
 
       # Close the consumer: stop #each if it is running, wait for it to
       # return, and close the channel. Messages left unsettled go back on the
-      # queue, and a queue of the consumer's own goes with its connection.
+      # queue. A queue of the consumer's own is deleted, with whatever is in
+      # it.
       def close
         return if @closed
 
@@ -395,6 +406,7 @@ module Async
         done.wait if done && @consuming && !@fiber.equal?(Fiber.current)
         @client.unregister(@link)
         channel, @channel = @channel, nil
+        delete_own_queue(channel)
         channel&.close
         nil
       end
@@ -492,13 +504,36 @@ module Async
             return false
           end
         else
-          ok = channel.call(P::Queue::Declare.encode(channel.id, @requested_name, false, false, true, false, false,
+          ok = channel.call(P::Queue::Declare.encode(channel.id, @requested_name, false, false, true, @auto_delete, false,
                                                      @queue_arguments), P::Queue::DeclareOk)
           @queue_name       = ok.queue
           @queue_connection = connection
         end
         @bindings.each { |binding| bind_queue(channel, binding) }
         true
+      end
+
+      # Delete the queue of the consumer's own, if it has one and it is still
+      # there. Left alone it would last as long as its connection, which a
+      # client keeps for the life of the application, and go on filling from
+      # its bindings with nobody to read it. On the consumer's channel if that
+      # is open, and otherwise on one of its own on the queue's connection;
+      # never by waiting for a connection, since a queue whose connection has
+      # gone has gone with it. What the broker refuses is logged and left.
+      def delete_own_queue(channel)
+        connection = @queue_connection
+        @queue_connection = nil
+        return unless @exclusive && @queue_name && connection&.open?
+
+        own     = channel&.open? && channel.connection.equal?(connection)
+        channel = connection.open_channel unless own
+        begin
+          channel.call(P::Queue::Delete.encode(channel.id, @queue_name, false, false, false), P::Queue::DeleteOk)
+        ensure
+          channel.close unless own
+        end
+      rescue Error => error
+        @client.logger.debug(self, "Consumer could not delete its own queue #{@queue_name} on closing", exception: error)
       end
 
       def bind_queue(channel, binding)

@@ -486,8 +486,10 @@ debug only.
 
 ### A queue of the consumer's own
 
-Given no queue, the consumer declares one that is its alone: exclusive to its
-connection, and gone when that connection goes.
+Given no queue, the consumer declares one that is its alone, exclusive to its
+connection. `close` deletes it, with whatever is in it; so does the connection
+going, if that comes first. A consumer per stream or request, closed when it
+ends, leaves nothing behind.
 
 ```ruby
 replies = client.consumer(prefetch: 50)
@@ -515,6 +517,36 @@ same name is then declared again after every reconnect.
 
 In a cluster, let the broker name the queue. A name it chooses is new each
 time, so it cannot collide with the old one.
+
+### `TransientConsumer`
+
+For something short-lived, such as a server-sent events stream to one
+browser, `client.transient_consumer` runs once and leaves nothing behind:
+
+```ruby
+stream = client.transient_consumer(prefetch: 50).bind("events", routing_key: "user.42.*")
+stream.each do |message|
+  sse.write(message.body)
+  message.ack
+end
+# closed, and its queue deleted, however each ended
+```
+
+- **Its queue is its own:** named by the broker, exclusive and auto-delete.
+  It takes no queue name.
+- **`each` runs once.** Whatever ends it closes the consumer and deletes the
+  queue, with anything still in it: `stop`, a `break`, an exception from the
+  block, the broker cancelling it, the connection going, or a `close`.
+- **A lost connection ends it** with `:connection_lost`, and it never moves
+  to the next connection. The queue went with the connection, and carrying
+  on from a new one would silently miss what was published in between.
+  That includes a connection lost before `each` began.
+- **Closing one that never ran** deletes its queue too.
+
+It takes `prefetch`, `queue_arguments` and `arguments`, and has `bind`,
+`unbind`, `stop` and `close`. `each` returns `:stopped`, `:cancelled`,
+`:connection_lost` or `:closed`, and a second `each` raises `ClosedError`.
+`cluster.transient_consumer` makes one on a node and never moves it.
 
 ## Request and reply (RPC)
 

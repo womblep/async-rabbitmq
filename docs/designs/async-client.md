@@ -117,11 +117,25 @@ consumer, like `on_attach`, called in the fiber running `each`. `on_resubscribed
 number of attempts before the consumer, as the client's hooks put the client last.
 
 A consumer's own queue is declared `exclusive` by the consumer on its own channel, and re-declared
-and re-bound each time it attaches.
+and re-bound each time it attaches. `close` deletes it: exclusive queues go with their connection,
+but a client keeps one connection for the life of the application, so a consumer made and closed
+per stream would otherwise leave a queue behind each time, still filling from its bindings. The
+delete goes on the consumer's channel, or on a channel of its own on the queue's connection if the
+broker had closed the consumer's; it never waits for a connection, since a queue whose connection
+has gone has gone with it.
 
 **ManagedConsumer.** A `Consumer` plus a pool of worker fibers, grown on demand up to `concurrency`
 and reused. `run` only moves messages from the consumer to the pool's queue. Stopping cancels the
 consumer, requeues what had not started, waits `drain_timeout` for what had, then stops the rest.
+
+**TransientConsumer.** A `Consumer` of its own exclusive, broker-named queue, made with
+`on_connection_loss: :end` and an internal `auto_delete: true`, wrapped so that `each` runs once
+and closes it in an `ensure`. Closing deletes the queue as any consumer's own queue is deleted;
+auto-delete is a backstop for a process that dies without closing, and is safe only because the
+consumer never runs again (a `Consumer` that stops and runs again would lose its queue at the
+stop). A connection lost before `each` begins is caught by asking whether the queue's connection
+is still open, so `each` returns `:connection_lost` instead of declaring a fresh queue. Nobody but
+the owning connection can delete an exclusive queue, so the broker cancelling one is rare.
 
 **Rpc.** A `Publisher` and a `Consumer` of a broker-named exclusive queue, joined by a map of
 correlation id to promise. `request` puts its promise in the map, publishes `mandatory` with the

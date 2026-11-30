@@ -329,6 +329,18 @@ RSpec.describe Async::RabbitMQ::Cluster, :integration do
     end
   end
 
+  it "makes a transient consumer on one node, which ends when that node is lost" do
+    with_cluster do |cluster, _, proxied, _|
+      stream  = placed_on(proxied) { cluster.transient_consumer }
+      running = Async { stream.each(&:ack) }
+      wait_for { stream.consumer_tag }
+      toxiproxy_rabbitmq.down do
+        expect(running.wait).to eq(:connection_lost)
+      end
+      expect(stream).to be_closed
+    end
+  end
+
   it "closes what was made through it" do
     consumer = publisher = nil
     with_cluster do |cluster, _, _, _|

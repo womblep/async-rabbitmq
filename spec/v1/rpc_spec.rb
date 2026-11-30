@@ -197,6 +197,7 @@ RSpec.describe Async::RabbitMQ::Rpc, :integration do
       responder(client)
       client.rpc { |rpc| expect((held = rpc).request("x", routing_key: "price").body).to eq("reply to x") }
       expect(held).to be_closed
+      expect(client.queue?(held.reply_queue)).to be false # its reply queue went with it
       held = client.rpc
     end
     expect { held.request("x", routing_key: "price") }.to raise_error(Async::RabbitMQ::ClosedError)
