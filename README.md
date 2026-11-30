@@ -246,7 +246,8 @@ one message. A body is a `String`.
 | `max_unconfirmed` | 1000 | Messages sent and not yet answered; a publish beyond that waits |
 | `resend` | `false` | Send unanswered messages again after a lost connection; see below |
 | `confirms` | `true` | Have the broker answer for each message; see [Without confirms](#without-confirms) |
-| `no_connection` | `:wait` | `:raise` to raise `ConnectionError` instead of waiting while there is no connection; see [With no connection](#with-no-connection) |
+| `no_connection` | `:wait` | `:raise` to raise `NoConnectionError` instead of waiting while there is no connection; see [With no connection](#with-no-connection) |
+| `wait_timeout` | `nil` | With `:wait`, seconds to wait for a connection before raising `NoConnectionError`; `nil` waits for as long as it takes |
 
 ### Not waiting: `submit`
 
@@ -288,7 +289,7 @@ consumers can stand to see a message twice.
 
 A message published while there is no connection has not been sent at all. It
 waits for the next connection, under either setting, unless the publisher was
-made with [`no_connection: :raise`](#with-no-connection).
+made with [`no_connection: :raise` or a `wait_timeout`](#with-no-connection).
 
 ### Without confirms
 
@@ -307,29 +308,53 @@ exchange that does not exist for example, is logged as a warning, because
 nothing else will say so.
 
 It waits for a connection while there is none, unless made with
-`no_connection: :raise`, and while the broker has publishing blocked.
+`no_connection: :raise` or a `wait_timeout`, and while the broker has publishing blocked.
 `mandatory` and `resend` need confirms and raise `ArgumentError`.
 `max_unconfirmed` does not apply.
 
 ### With no connection
 
-By default a publish made while there is no connection waits for one. To be
-told at once instead, as Bunny does:
+By default anything that needs a connection waits for one while there is
+none, for as long as it takes. Publishers and consumers can be told
+otherwise:
 
 ```ruby
-publisher = client.publisher("events", no_connection: :raise)
+client.publisher("events", no_connection: :raise)   # raise at once, as Bunny does
+client.transient_consumer(wait_timeout: 5)          # wait up to 5 seconds, then raise
 ```
 
-- **No connection:** `publish` and `submit` raise `ConnectionError`.
+Either way what is raised is `NoConnectionError`, a `ConnectionError`.
+
+- **`no_connection: :raise`** raises at once.
+- **`wait_timeout: seconds`**, with the default `no_connection: :wait`, waits
+  that long first. An outage shorter than that is ridden out unnoticed. For a
+  stream per browser it also keeps clients that would only retry from coming
+  straight back to fail again, a few seconds apart, for as long as the outage
+  lasts.
+
+What it covers:
+
+| | `no_connection` and `wait_timeout` apply to |
+|---|---|
+| Publisher | `publish` and `submit` |
+| Consumer, `ManagedConsumer`, `TransientConsumer` | Making it, `bind`, `unbind`, and starting `each` or `run` |
+
+A consumer that is already running is not affected: `on_connection_loss` says
+what it does when the connection goes. A transient consumer ends with
+`:connection_lost` either way.
+
+For a publisher with either setting:
+
 - **A message still waiting to go out when the connection is lost** fails
   with the `ConnectionError` instead of going on the next connection.
 - **A message sent and not yet answered for** fails with `UnconfirmedError`,
   as it does by default.
 - **A channel the broker closed** is opened again on the same connection, and
   that is waited for.
+- **`resend`** waits for the next connection for as long as it takes, so it
+  raises `ArgumentError` with either.
 
-It works with or without confirms. `resend` waits for the next connection, so
-it raises `ArgumentError` with `no_connection: :raise`.
+`no_connection: :raise` with a `wait_timeout` raises `ArgumentError`.
 
 ### Message age
 
@@ -389,6 +414,8 @@ block that is running; `each` returns when the block finishes.
 | `exclusive` | `true` with no queue named | The queue is the consumer's own |
 | `queue_arguments` | `{}` | Arguments for the consumer's own queue |
 | `arguments` | `{}` | Arguments for `basic.consume` |
+| `no_connection` | `:wait` | `:raise` to raise `NoConnectionError` instead of waiting while there is no connection; see [With no connection](#with-no-connection) |
+| `wait_timeout` | `nil` | With `:wait`, seconds to wait for a connection first |
 
 #### A consumer the broker cancels
 
@@ -486,8 +513,10 @@ debug only.
 
 ### A queue of the consumer's own
 
-Given no queue, the consumer declares one that is its alone: exclusive to its
-connection, and gone when that connection goes.
+Given no queue, the consumer declares one that is its alone, exclusive to its
+connection. `close` deletes it, with whatever is in it; so does the connection
+going, if that comes first. A consumer per stream or request, closed when it
+ends, leaves nothing behind.
 
 ```ruby
 replies = client.consumer(prefetch: 50)
@@ -515,6 +544,37 @@ same name is then declared again after every reconnect.
 
 In a cluster, let the broker name the queue. A name it chooses is new each
 time, so it cannot collide with the old one.
+
+### `TransientConsumer`
+
+For something short-lived, such as a server-sent events stream to one
+browser, `client.transient_consumer` runs once and leaves nothing behind:
+
+```ruby
+stream = client.transient_consumer(prefetch: 50).bind("events", routing_key: "user.42.*")
+stream.each do |message|
+  sse.write(message.body)
+  message.ack
+end
+# closed, and its queue deleted, however each ended
+```
+
+- **Its queue is its own:** named by the broker, exclusive and auto-delete.
+  It takes no queue name.
+- **`each` runs once.** Whatever ends it closes the consumer and deletes the
+  queue, with anything still in it: `stop`, a `break`, an exception from the
+  block, the broker cancelling it, the connection going, or a `close`.
+- **A lost connection ends it** with `:connection_lost`, and it never moves
+  to the next connection. The queue went with the connection, and carrying
+  on from a new one would silently miss what was published in between.
+  That includes a connection lost before `each` began.
+- **Closing one that never ran** deletes its queue too.
+
+It takes `prefetch`, `queue_arguments`, `arguments`, `no_connection` and
+`wait_timeout`, and has `bind`,
+`unbind`, `stop` and `close`. `each` returns `:stopped`, `:cancelled`,
+`:connection_lost` or `:closed`, and a second `each` raises `ClosedError`.
+`cluster.transient_consumer` makes one on a node and never moves it.
 
 ## Request and reply (RPC)
 
@@ -707,6 +767,7 @@ Everything raised is an `Async::RabbitMQ::Error`.
 | Error | Meaning |
 |---|---|
 | `ConnectionError` | The connection failed or was lost. Has `code` and `text` when the broker closed it |
+| `NoConnectionError` | A kind of `ConnectionError`: there was no connection, and `no_connection: :raise` or a `wait_timeout` said not to wait (longer) |
 | `ConnectTimeoutError`, `AuthenticationError`, `HeartbeatTimeoutError`, `ProtocolError` | Kinds of `ConnectionError` |
 | `ChannelError` | The broker refused a request. Has `code`, `text`, and `not_found?`, `access_refused?`, `resource_locked?`, `precondition_failed?` |
 | `PublishError` | A message was not taken: `NackedError`, `ReturnedError`, `UnconfirmedError` |

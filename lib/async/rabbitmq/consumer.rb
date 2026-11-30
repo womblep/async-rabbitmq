@@ -37,8 +37,9 @@ module Async
     # == A queue of the consumer's own
     #
     # Given no queue, or +exclusive: true+, the consumer declares a queue
-    # that is its alone - exclusive to its connection, and gone when that
-    # connection goes - and binds it as asked:
+    # that is its alone - exclusive to its connection - and binds it as
+    # asked. #close deletes it; so does the connection going, if that comes
+    # first:
     #
     #   replies = client.consumer(prefetch: 50)
     #   replies.queue_name                       # the name the broker chose
@@ -111,6 +112,15 @@ module Async
     #                      no queue is named, false otherwise.
     # [queue_arguments]    arguments for the consumer's own queue.
     # [arguments]          arguments for basic.consume.
+    # [no_connection]      :wait (the default) or :raise: what making the
+    #                      consumer, #bind, #unbind and starting #each do
+    #                      while the client has no connection. :raise
+    #                      raises NoConnectionError at once.
+    # [wait_timeout]       with :wait, seconds to wait for a connection
+    #                      before raising NoConnectionError. Default nil:
+    #                      for as long as it takes. A connection lost while
+    #                      #each runs is not affected: +on_connection_loss+
+    #                      says what happens then.
     #
     # For handlers that run concurrently, are acked when they return and
     # nacked when they raise, see ManagedConsumer, which is built on this.
@@ -139,7 +149,9 @@ module Async
       attr :consumer_tag
 
       def initialize(client, queue = nil, prefetch: 100, on_connection_loss: :wait, on_cancel: :end, exclusive: nil,
-                     queue_arguments: {}, arguments: {}, link: nil, relocate: nil)
+                     queue_arguments: {}, arguments: {}, no_connection: :wait, wait_timeout: nil, link: nil,
+                     relocate: nil, auto_delete: false)
+        NoConnection.check(no_connection, wait_timeout)
         unless CANCEL_POLICIES.include?(on_cancel)
           raise ArgumentError, "on_cancel must be :end or :resubscribe (got #{on_cancel.inspect})"
         end
@@ -162,10 +174,15 @@ module Async
         @queue_name      = name.empty? ? nil : name
         @exclusive       = exclusive ? true : false
         @queue_arguments = queue_arguments
+        # Internal, for TransientConsumer: declare the consumer's own queue
+        # auto-delete, which suits only a consumer that runs once.
+        @auto_delete     = auto_delete ? true : false
         @arguments       = arguments
         @prefetch        = prefetch
         @on_loss         = on_connection_loss
         @on_cancel       = on_cancel
+        @no_connection   = no_connection
+        @wait_timeout    = wait_timeout
         @pause           = nil # Promise a wait between attempts to resubscribe ends on
         # What is registered with the client: this consumer, or the
         # ManagedConsumer built on it. And, for a consumer of a Cluster, how
@@ -191,7 +208,7 @@ module Async
 
         client.register(@link)
         begin
-          channel
+          channel(connection_deadline)
         rescue Exception # rubocop:disable Lint/RescueException
           client.unregister(@link)
           @closed = true
@@ -208,6 +225,17 @@ module Async
       def exclusive?
         @exclusive
       end
+
+      # Internal, for TransientConsumer: true while the connection the
+      # consumer's own queue was declared on is open, so the queue is there.
+      def own_queue_open?
+        @queue_connection&.open? ? true : false
+      end
+
+      # :wait or :raise, and with :wait the seconds to wait (nil for as long
+      # as it takes): what making the consumer, #bind, #unbind and starting
+      # #each do while the client has no connection.
+      attr :no_connection, :wait_timeout
 
       # :wait, :end or :move.
       def on_connection_loss
@@ -238,7 +266,7 @@ module Async
         begin
           # If there is a channel the binding is made now; if there is not,
           # opening one makes it with the rest.
-          current&.open? ? bind_queue(current, binding) : channel
+          current&.open? ? bind_queue(current, binding) : channel(connection_deadline)
         rescue ChannelError
           # Refused, and it would be refused again on every reconnect.
           @bindings.delete(binding)
@@ -254,7 +282,7 @@ module Async
 
         # On whatever channel there is or can be had: the queue outlives its
         # channel, and the binding with it.
-        current = channel
+        current = channel(connection_deadline)
         current.call(P::Queue::Unbind.encode(current.id, @queue_name, binding[0], binding[1], arguments),
                      P::Queue::UnbindOk)
         self
@@ -307,7 +335,7 @@ module Async
         @stopping = false
         result    = nil
         begin
-          subscribe
+          subscribe(connection_deadline)
           loop do
             # Checked before the wait as well as after: a stop asked for
             # while the block ran must not go on to hand out what is waiting.
@@ -381,7 +409,8 @@ module Async
 
       # Close the consumer: stop #each if it is running, wait for it to
       # return, and close the channel. Messages left unsettled go back on the
-      # queue, and a queue of the consumer's own goes with its connection.
+      # queue. A queue of the consumer's own is deleted, with whatever is in
+      # it.
       def close
         return if @closed
 
@@ -395,6 +424,7 @@ module Async
         done.wait if done && @consuming && !@fiber.equal?(Fiber.current)
         @client.unregister(@link)
         channel, @channel = @channel, nil
+        delete_own_queue(channel)
         channel&.close
         nil
       end
@@ -434,8 +464,10 @@ module Async
       # The consumer's channel, opened and prepared if there is none: prefetch
       # set and, for a queue of its own, the queue declared and bound. Waits
       # for a connection if need be. Raises what the broker refuses, and
-      # ClosedError or ConnectionError once the client has ended.
-      def channel
+      # ClosedError or ConnectionError once the client has ended, and
+      # NoConnectionError once +deadline+, if given, has passed with no
+      # connection.
+      def channel(deadline = nil)
         current = @channel
         return current if current&.open?
 
@@ -447,7 +479,7 @@ module Async
           loop do
             raise ClosedError, "This consumer has been closed" if @closed
 
-            fresh = @channel = @client.open_channel(self)
+            fresh = @channel = @client.open_channel(self, deadline: deadline)
             if @closed
               @channel = nil
               fresh.close
@@ -492,13 +524,36 @@ module Async
             return false
           end
         else
-          ok = channel.call(P::Queue::Declare.encode(channel.id, @requested_name, false, false, true, false, false,
+          ok = channel.call(P::Queue::Declare.encode(channel.id, @requested_name, false, false, true, @auto_delete, false,
                                                      @queue_arguments), P::Queue::DeclareOk)
           @queue_name       = ok.queue
           @queue_connection = connection
         end
         @bindings.each { |binding| bind_queue(channel, binding) }
         true
+      end
+
+      # Delete the queue of the consumer's own, if it has one and it is still
+      # there. Left alone it would last as long as its connection, which a
+      # client keeps for the life of the application, and go on filling from
+      # its bindings with nobody to read it. On the consumer's channel if that
+      # is open, and otherwise on one of its own on the queue's connection;
+      # never by waiting for a connection, since a queue whose connection has
+      # gone has gone with it. What the broker refuses is logged and left.
+      def delete_own_queue(channel)
+        connection = @queue_connection
+        @queue_connection = nil
+        return unless @exclusive && @queue_name && connection&.open?
+
+        own     = channel&.open? && channel.connection.equal?(connection)
+        channel = connection.open_channel unless own
+        begin
+          channel.call(P::Queue::Delete.encode(channel.id, @queue_name, false, false, false), P::Queue::DeleteOk)
+        ensure
+          channel.close unless own
+        end
+      rescue Error => error
+        @client.logger.debug(self, "Consumer could not delete its own queue #{@queue_name} on closing", exception: error)
       end
 
       def bind_queue(channel, binding)
@@ -527,6 +582,14 @@ module Async
         told(:on_attach, @on_attach)
       end
 
+      # How long, from now, something the application asked for waits for a
+      # connection: nil for as long as it takes. A consumer coming back after
+      # a lost connection or a cancel is not asked: on_connection_loss and
+      # on_cancel say what it does.
+      def connection_deadline
+        NoConnection.deadline(@no_connection, @wait_timeout)
+      end
+
       # Call one of the consumer's blocks. What it raises is its own problem.
       def told(name, block, *arguments)
         block&.call(*arguments, @link)
@@ -534,16 +597,19 @@ module Async
         @client.logger.error(self, "#{name} for #{@queue_name} raised", exception: error)
       end
 
-      # Start consuming on the consumer's channel, opening one if need be.
-      def subscribe
+      # Start consuming on the consumer's channel, opening one if need be,
+      # waiting for a connection until +deadline+ if there is one.
+      def subscribe(deadline = nil)
         stale = 0
         begin
-          channel = self.channel
+          channel = self.channel(deadline)
           ok = channel.call(P::Basic::Consume.encode(channel.id, @queue_name, "", false, false, false, false,
                                                      @arguments), P::Basic::ConsumeOk)
           @consumer_tag     = ok.consumer_tag
           @consuming        = channel
           @broker_cancelled = false
+        rescue NoConnectionError
+          raise
         rescue ConnectionError
           raise if @closed || @client.closed? || @client.failure
 

@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- `Async::RabbitMQ`: `no_connection: :raise` on consumers too (`Consumer`, `ManagedConsumer`,
+  `TransientConsumer`): making one, `bind`, `unbind` and starting `each` raise at once while
+  there is no connection. A consumer already running is unaffected. And `wait_timeout:` on
+  publishers and consumers, with the default `no_connection: :wait`, waits that many seconds for
+  a connection before raising. What is raised is the new `NoConnectionError`, a `ConnectionError`;
+  a publisher with `no_connection: :raise` used to raise a plain `ConnectionError`.
+- `Async::RabbitMQ`: `TransientConsumer`, for short-lived consumers such as a server-sent
+  events stream. `client.transient_consumer` declares an exclusive, auto-delete queue the broker
+  names, and takes no queue name. `each` runs once, and whatever ends it - `stop`, `break`, an
+  exception, a broker cancel, a lost connection or `close` - closes the consumer and deletes the
+  queue. A lost connection ends it with `:connection_lost` and never carries on to the next one.
+  Also on `Cluster`.
+
+### Fixed
+
+- `Async::RabbitMQ`: a consumer's own queue (one it declared itself, given no queue or
+  `exclusive: true`) is deleted when the consumer is closed. It used to last until the client's
+  connection closed, which is usually the life of the application, so a consumer made and closed
+  per stream or request left a queue behind each time, still filling from its bindings. An
+  `Rpc`'s reply queue goes with it the same way.
+
 ## [0.11.0] - 2026-11-29
 
 ### Added

@@ -337,6 +337,20 @@ module Async
         end
       end
 
+      # A TransientConsumer: a queue of its own, consumed once, and deleted
+      # however that ends. With a block, yields it and closes it afterwards. See
+      # TransientConsumer for the options.
+      def transient_consumer(**options)
+        consumer = TransientConsumer.new(self, **options)
+        return consumer unless block_given?
+
+        begin
+          yield consumer
+        ensure
+          consumer.close
+        end
+      end
+
       # Whether a queue of this name exists on the broker.
       def queue?(name)
         queue_status(name.to_s)
@@ -447,24 +461,37 @@ module Async
 
       # The open connection, waiting for one if there is none. Raises
       # ClosedError once the client is closed, and the last connection error
-      # once it has given up.
-      def connection
+      # once it has given up. With a +deadline+ (NoConnection::Deadline) it
+      # raises NoConnectionError once that has passed with no connection.
+      def connection(deadline = nil)
         loop do
-          connection = @ready.wait
+          ready = @ready
+          if deadline && !ready.resolved?
+            raise deadline.error(@endpoint) if deadline.expired?
+
+            ready.wait?(timeout: deadline.remaining)
+            next
+          end
+
+          connection = ready.wait
           return connection if connection.open?
           raise ClosedError, "This client has been closed" if @closed
 
           # Lost, and the supervisor has not got to it yet: start the wait for
           # the next one here, so that this does not spin on a dead connection.
           lost(connection)
+          raise deadline.error(@endpoint) if deadline&.expired?
         end
       end
 
       # A channel on the current connection, waiting for a connection if need
-      # be. +delegate+ hears what the broker sends on it, and when it closes.
-      def open_channel(delegate = nil)
+      # be, until +deadline+ if there is one. +delegate+ hears what the broker
+      # sends on it, and when it closes.
+      def open_channel(delegate = nil, deadline: nil)
         loop do
-          return connection.open_channel(delegate)
+          return connection(deadline).open_channel(delegate)
+        rescue NoConnectionError
+          raise
         rescue ConnectionError
           # Went between being handed over and being used. Wait for the next.
           raise if @closed || @failure

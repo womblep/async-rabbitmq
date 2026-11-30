@@ -18,6 +18,10 @@ module Async
       end
     end
 
+    # There was no connection, and the publisher or consumer was made with
+    # +no_connection: :raise+, or waited +wait_timeout+ for one.
+    class NoConnectionError < ConnectionError; end
+
     # The connection could not be established in time.
     class ConnectTimeoutError < ConnectionError; end
 

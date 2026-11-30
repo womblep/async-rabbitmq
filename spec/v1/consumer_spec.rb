@@ -420,6 +420,99 @@ RSpec.describe "Consumers", :integration do
       end
     end
 
+    describe "with no_connection: :raise, or a wait_timeout" do
+      def disconnected(client)
+        toxiproxy_rabbitmq.down do
+          wait_for { !client.connected? }
+          yield
+        end
+      end
+
+      def elapsed(started) = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+      it "raises NoConnectionError at once from making a consumer, binding it, and starting each" do
+        skip "toxiproxy not available" unless toxiproxy_available?
+
+        with_client(port: TOXIPROXY_PORT, endpoint_options: { timeout: 1 }) do |client, _|
+          queue    = client.queue("work")
+          events   = client.exchange("events", :fanout)
+          consumer = queue.consumer(no_connection: :raise)
+          own      = client.consumer(no_connection: :raise)
+          expect(consumer.no_connection).to eq(:raise)
+          disconnected(client) do
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            expect { client.consumer("work", no_connection: :raise) }
+              .to raise_error(Async::RabbitMQ::NoConnectionError, /no_connection: :raise/)
+            expect { client.managed_consumer("work", no_connection: :raise) }
+              .to raise_error(Async::RabbitMQ::NoConnectionError)
+            expect { consumer.each(&:ack) }.to raise_error(Async::RabbitMQ::NoConnectionError)
+            expect(consumer).not_to be_running
+            expect { own.bind(events) }.to raise_error(Async::RabbitMQ::NoConnectionError)
+            expect(elapsed(started)).to be < 0.3
+          end
+          expect(client.link_count).to eq(2)
+        end
+      end
+
+      it "waits up to wait_timeout, and rides out a shorter outage" do
+        skip "toxiproxy not available" unless toxiproxy_available?
+
+        with_client(port: TOXIPROXY_PORT, endpoint_options: { timeout: 1 }) do |client, _|
+          client.queue("work")
+          disconnected(client) do
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            expect { client.consumer("work", wait_timeout: 0.5) }
+              .to raise_error(Async::RabbitMQ::NoConnectionError, /within 0.5s/)
+            expect(elapsed(started)).to be_between(0.4, 1.5)
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            expect { client.transient_consumer(wait_timeout: 0.5) }.to raise_error(Async::RabbitMQ::NoConnectionError)
+            expect(elapsed(started)).to be_between(0.4, 1.5)
+          end
+
+          making = nil
+          disconnected(client) do
+            making = Async { client.transient_consumer(wait_timeout: 10) }
+            sleep 0.3
+            expect(making).to be_running
+          end
+          stream = making.wait
+          expect(stream.wait_timeout).to eq(10)
+          expect(client.queue?(stream.queue_name)).to be true
+          stream.close
+        end
+      end
+
+      it "leaves a running each alone: on_connection_loss says what happens to that" do
+        skip "toxiproxy not available" unless toxiproxy_available?
+
+        with_client(port: TOXIPROXY_PORT, endpoint_options: { timeout: 1 }) do |client, _|
+          queue    = client.queue("work")
+          consumer = queue.consumer(no_connection: :raise)
+          got      = []
+          running  = Async { consumer.each { |m| got << m.body; m.ack } }
+          wait_for { consumer.consumer_tag }
+          disconnected(client) { sleep 0.5 }
+
+          client.publisher { |publisher| publisher.publish("after", routing_key: "work") }
+          wait_for(timeout: 10) { got == %w[after] }
+          expect(running).to be_running
+          consumer.stop
+          expect(running.wait).to eq(:stopped)
+        end
+      end
+
+      it "refuses :raise with a wait_timeout, and values it does not know" do
+        with_client do |client, _|
+          client.queue("work")
+          expect { client.consumer("work", no_connection: :raise, wait_timeout: 5) }
+            .to raise_error(ArgumentError, /wait_timeout/)
+          expect { client.consumer("work", no_connection: :later) }.to raise_error(ArgumentError, /no_connection/)
+          expect { client.transient_consumer(wait_timeout: -1) }.to raise_error(ArgumentError, /wait_timeout/)
+          expect(client.consumer("work").no_connection).to eq(:wait)
+        end
+      end
+    end
+
     describe "when the broker cancels it, and it was asked to resubscribe" do
       # What the broker does when it cancels a consumer and leaves the queue:
       # the consumer is gone at the broker, and the client is told.
@@ -756,6 +849,70 @@ RSpec.describe "Consumers", :integration do
         end
       end
 
+      it "deletes the queue when it is closed, while the client keeps its connection" do
+        with_client do |client, _|
+          events   = client.exchange("events", :fanout)
+          streams  = Array.new(3) { client.consumer.bind(events) }
+          names    = streams.map(&:queue_name)
+          running  = Async { streams.first.each(&:ack) }
+          wait_for { streams.first.consumer_tag }
+          first    = current_connection(client)
+
+          streams.each(&:close)
+          expect(running.wait).to eq(:closed)
+          names.each { |name| expect(client.queue?(name)).to be false }
+          # Nothing was left to fill from the binding.
+          events.publisher { |publisher| publisher.publish("nobody") }
+          expect(current_connection(client)).to equal(first)
+        end
+      end
+
+      it "deletes a named queue of its own, so that the name can be had again at once" do
+        with_client do |client, _|
+          client.consumer("stream.42", exclusive: true).close
+          expect(client.queue?("stream.42")).to be false
+          again = client.consumer("stream.42", exclusive: true)
+          expect(again.queue_name).to eq("stream.42")
+        end
+      end
+
+      it "deletes the queue on a channel of its own when its own has been closed by the broker" do
+        with_client do |client, _|
+          consumer = client.consumer
+          name     = consumer.queue_name
+          # Refused, which closes the consumer's channel and leaves the queue.
+          expect { consumer.bind("no-such-exchange") }.to raise_error(Async::RabbitMQ::ChannelError)
+          expect(client.queue?(name)).to be true
+
+          consumer.close
+          expect(client.queue?(name)).to be false
+        end
+      end
+
+      it "closes without waiting when the connection has gone, taking the queue with it" do
+        skip "toxiproxy not available" unless toxiproxy_available?
+
+        with_client(port: TOXIPROXY_PORT, endpoint_options: { timeout: 1 }) do |client, _|
+          consumer = client.consumer
+          name     = consumer.queue_name
+          toxiproxy_rabbitmq.down do
+            wait_for { !client.connected? }
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            consumer.close
+            expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.5
+          end
+          wait_for(timeout: 10) { client.connected? }
+          expect(client.queue?(name)).to be false
+        end
+      end
+
+      it "leaves a queue that is not its own alone" do
+        with_client do |client, _|
+          client.queue("work").consumer.close
+          expect(client.queue?("work")).to be true
+        end
+      end
+
       it "keeps the queue between runs on one connection" do
         with_client do |client, _|
           consumer = client.consumer
@@ -1089,6 +1246,9 @@ RSpec.describe "Consumers", :integration do
           consumer.stop if seen.size == 3
         end
         expect(seen).to match_array(%w[e0 e1 e2])
+        name = consumer.queue_name
+        consumer.close
+        expect(client.queue?(name)).to be false
       end
     end
 

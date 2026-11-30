@@ -66,16 +66,17 @@ module Async
     # can be lost, sent faster than confirms allow.
     #
     # It waits for a connection while there is none, as any publisher does
-    # unless made with +no_connection: :raise+, and while the broker has
-    # publishing blocked. +mandatory+ and +resend+ need confirms and are
-    # refused, and +max_unconfirmed+ does not apply.
+    # unless made with +no_connection: :raise+ or a +wait_timeout+, and while
+    # the broker has publishing blocked. +mandatory+ and +resend+ need
+    # confirms and are refused, and +max_unconfirmed+ does not apply.
     #
     # == With no connection
     #
     # By default a publish made while the client has no connection waits for
-    # one. With +no_connection: :raise+ it raises ConnectionError at once
-    # instead, as Bunny does; so does a message still waiting to go out when
-    # the connection is lost, which then fails with the ConnectionError
+    # one for as long as it takes. With +no_connection: :raise+ it raises
+    # NoConnectionError at once instead, as Bunny does; with +wait_timeout+
+    # it waits that many seconds first. Either way a message still waiting
+    # to go out when the connection is lost fails with the ConnectionError
     # instead of going on the next. What had gone out and not been answered
     # for fails with UnconfirmedError either way. A channel being opened again
     # on a connection that is there - the broker closed the last one - is
@@ -89,7 +90,7 @@ module Async
     #              its return is matched to it; consumers will see it.
     # [persistent] have the broker write the message to disk. Default true.
     #
-    # And five for the publisher alone:
+    # And six for the publisher alone:
     #
     # [timestamps]      stamp each message with when it was published: the
     #                   +timestamp+ property, in seconds, and the
@@ -101,6 +102,9 @@ module Async
     #                   true; see "Without confirms" above.
     # [no_connection]   :wait (the default) or :raise; see "With no
     #                   connection" above.
+    # [wait_timeout]    with :wait, seconds to wait for a connection before
+    #                   raising NoConnectionError. Default nil: for as long
+    #                   as it takes.
     # [resend]          send again, on the next connection, what the broker
     #                   had not answered for when one is lost. Default false.
     # [max_unconfirmed] how many messages may be waiting for the broker's
@@ -125,17 +129,15 @@ module Async
       # has been sent.
       CLOSE_TIMEOUT = 5
 
-      NO_CONNECTION = %i[wait raise].freeze
-
       attr :client, :exchange
 
       def initialize(client, exchange = "", mandatory: false, persistent: true, resend: false,
-                     timestamps: true, max_unconfirmed: 1000, confirms: true, no_connection: :wait)
-        unless NO_CONNECTION.include?(no_connection)
-          raise ArgumentError, "no_connection must be :wait or :raise (got #{no_connection.inspect})"
-        end
-        if resend && no_connection == :raise
-          raise ArgumentError, "resend waits for the next connection, so it cannot be used with no_connection: :raise"
+                     timestamps: true, max_unconfirmed: 1000, confirms: true, no_connection: :wait,
+                     wait_timeout: nil)
+        NoConnection.check(no_connection, wait_timeout)
+        if resend && NoConnection.bounded?(no_connection, wait_timeout)
+          raise ArgumentError, "resend waits for the next connection for as long as it takes, so it cannot be used " \
+                               "with no_connection: :raise or a wait_timeout"
         end
         unless confirms
           raise ArgumentError, "mandatory needs confirms: a returned message is reported with its confirm" if mandatory
@@ -144,6 +146,7 @@ module Async
 
         @confirms    = confirms ? true : false
         @no_connection = no_connection
+        @wait_timeout  = wait_timeout
         @timestamps  = timestamps
         @client      = client
         @exchange    = exchange.to_s
@@ -242,8 +245,9 @@ module Async
       end
 
       # :wait or :raise: what a publish does while the client has no
-      # connection.
-      attr :no_connection
+      # connection; and, with :wait, how many seconds it waits before raising
+      # NoConnectionError (nil for as long as it takes).
+      attr :no_connection, :wait_timeout
 
       # True if the broker answers for each message; false for a publisher
       # made with +confirms: false+.
@@ -371,9 +375,10 @@ module Async
         if error.is_a?(ChannelError)
           fail_sent(error)
         elsif error.is_a?(ConnectionError) && !@resend
-          # Under no_connection: :raise a message that had not gone out does
-          # not wait for the next connection either.
-          fail_sent(UnconfirmedError.new(error), unwritten: @no_connection == :raise ? error : nil)
+          # Under no_connection: :raise or a wait_timeout a message that had
+          # not gone out does not wait for the next connection either.
+          bounded = NoConnection.bounded?(@no_connection, @wait_timeout)
+          fail_sent(UnconfirmedError.new(error), unwritten: bounded ? error : nil)
         end
         @lost&.resolve(error)
         @drained&.resolve(true)
@@ -464,25 +469,24 @@ module Async
         @drained&.resolve(true) if @unconfirmed.empty?
       end
 
-      # The channel, waiting for one while there is none. Under
-      # +no_connection: :raise+ it raises ConnectionError at once if the client
-      # has no connection, and waits only while the channel is being opened
-      # again on the connection it has: looking again now and then, in case
-      # that connection goes too.
+      # The channel, waiting for one while there is none: for as long as it
+      # takes, or under +no_connection: :raise+ or a +wait_timeout+ until the
+      # deadline, raising NoConnectionError then if the client still has no
+      # connection. A channel being opened again on the connection the client
+      # has - the broker closed the last one - is always waited for, looking
+      # again now and then in case that connection goes too.
       def attached_channel
+        deadline = NoConnection.deadline(@no_connection, @wait_timeout)
         loop do
           raise closed_error if @closed
 
           channel = @channel and return channel
-          if @no_connection == :raise
-            unless @client.connected?
-              raise ConnectionError, "No connection to #{@client.endpoint}, and this publisher does not wait " \
-                                     "for one (no_connection: :raise)"
-            end
-
-            @ready.wait?(timeout: 0.1)
-          else
+          if deadline.nil?
             @ready.wait
+          else
+            raise deadline.error(@client.endpoint) if deadline.expired? && !@client.connected?
+
+            @ready.wait?(timeout: deadline.expired? ? 0.1 : [deadline.remaining, 0.1].min)
           end
         end
       end

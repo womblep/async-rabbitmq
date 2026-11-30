@@ -89,12 +89,18 @@ A write that fails part way counts as sent. With no confirms there is no one to 
 as a warning. `mandatory` and `resend` are refused: a return is only matched to its outcome
 through the confirm that follows it, and without confirms nothing is known to be unanswered.
 
-`no_connection: :raise`, with or without confirms, makes the wait for a channel raise
-`ConnectionError` when the client is not connected, as Bunny does. When the client is connected
+`no_connection: :raise`, or a `wait_timeout` with the default `:wait`, gives the wait for a
+channel a deadline (`NoConnection::Deadline`, now for `:raise`); past it, with the client not
+connected, it raises `NoConnectionError`, a `ConnectionError`. When the client is connected
 and only the channel is missing (the broker closed it and the keeper is opening another) it
 waits, looking at the client again every 100 ms in case the connection goes meanwhile. A lost
 connection also fails the outcomes not yet written, which would otherwise wait for the next
-channel. `resend` is refused with it, since resending is waiting for the next connection.
+channel. `resend` is refused with either, since resending is waiting for the next connection.
+
+Consumers take the same two options. `Client#open_channel` and `Client#connection` accept the
+deadline, and a consumer passes one for what the application asks of it directly: being made,
+`bind`, `unbind` and the subscribe that starts `each`. The subscribe after a lost connection or a
+cancel passes none, because `on_connection_loss` and `on_cancel` govern those.
 
 **Consumer.** Deliveries are pushed onto a queue by the delegate and pulled off by `each`, in the
 caller's fiber. The broker's prefetch bounds the queue. A `Message` holds the channel it arrived
@@ -117,11 +123,25 @@ consumer, like `on_attach`, called in the fiber running `each`. `on_resubscribed
 number of attempts before the consumer, as the client's hooks put the client last.
 
 A consumer's own queue is declared `exclusive` by the consumer on its own channel, and re-declared
-and re-bound each time it attaches.
+and re-bound each time it attaches. `close` deletes it: exclusive queues go with their connection,
+but a client keeps one connection for the life of the application, so a consumer made and closed
+per stream would otherwise leave a queue behind each time, still filling from its bindings. The
+delete goes on the consumer's channel, or on a channel of its own on the queue's connection if the
+broker had closed the consumer's; it never waits for a connection, since a queue whose connection
+has gone has gone with it.
 
 **ManagedConsumer.** A `Consumer` plus a pool of worker fibers, grown on demand up to `concurrency`
 and reused. `run` only moves messages from the consumer to the pool's queue. Stopping cancels the
 consumer, requeues what had not started, waits `drain_timeout` for what had, then stops the rest.
+
+**TransientConsumer.** A `Consumer` of its own exclusive, broker-named queue, made with
+`on_connection_loss: :end` and an internal `auto_delete: true`, wrapped so that `each` runs once
+and closes it in an `ensure`. Closing deletes the queue as any consumer's own queue is deleted;
+auto-delete is a backstop for a process that dies without closing, and is safe only because the
+consumer never runs again (a `Consumer` that stops and runs again would lose its queue at the
+stop). A connection lost before `each` begins is caught by asking whether the queue's connection
+is still open, so `each` returns `:connection_lost` instead of declaring a fresh queue. Nobody but
+the owning connection can delete an exclusive queue, so the broker cancelling one is rare.
 
 **Rpc.** A `Publisher` and a `Consumer` of a broker-named exclusive queue, joined by a map of
 correlation id to promise. `request` puts its promise in the map, publishes `mandatory` with the

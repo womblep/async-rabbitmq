@@ -184,6 +184,12 @@ module Async
         place.rpc(exchange, **options, &block)
       end
 
+      # A TransientConsumer on one of the nodes. It never moves: a lost
+      # connection ends it. See Client#transient_consumer.
+      def transient_consumer(**options, &block)
+        place.transient_consumer(**options, &block)
+      end
+
       # -----------------------------------------------------------------------
       # Declaring: sent to one node, remembered by all.
       # -----------------------------------------------------------------------
