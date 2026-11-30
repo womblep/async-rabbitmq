@@ -5,6 +5,7 @@ require "console"
 
 require_relative "rabbitmq/version"
 require_relative "rabbitmq/error"
+require_relative "rabbitmq/no_connection"
 require_relative "rabbitmq/tls"
 require_relative "rabbitmq/sasl"
 require_relative "rabbitmq/endpoint"

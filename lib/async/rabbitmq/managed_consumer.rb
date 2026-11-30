@@ -99,6 +99,8 @@ module Async
       def client = @consumer.client
       def on_connection_loss = @consumer.on_connection_loss
       def on_cancel = @consumer.on_cancel
+      def no_connection = @consumer.no_connection
+      def wait_timeout = @consumer.wait_timeout
 
       # The underlying Consumer's: see there.
       def queue_name = @consumer.queue_name

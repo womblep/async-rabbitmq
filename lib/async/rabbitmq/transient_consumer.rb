@@ -40,12 +40,22 @@ module Async
     #                   100; nil for no limit.
     # [queue_arguments] arguments for the queue (x-max-length, say).
     # [arguments]       arguments for basic.consume.
+    # [no_connection]   :wait (the default) or :raise: what making it and
+    #                   #bind do while the client has no connection. :raise
+    #                   raises NoConnectionError at once.
+    # [wait_timeout]    with :wait, seconds to wait for a connection before
+    #                   raising NoConnectionError. Default nil: for as long
+    #                   as it takes. For a stream per browser, a few seconds
+    #                   rides out a short outage and keeps clients that would
+    #                   only retry from coming straight back.
     class TransientConsumer
-      def initialize(client, prefetch: 100, queue_arguments: {}, arguments: {})
+      def initialize(client, prefetch: 100, queue_arguments: {}, arguments: {}, no_connection: :wait,
+                     wait_timeout: nil)
         @closed   = false
         @ran      = false
         @consumer = Consumer.new(client, nil, prefetch: prefetch, exclusive: true, on_connection_loss: :end,
                                               queue_arguments: queue_arguments, arguments: arguments,
+                                              no_connection: no_connection, wait_timeout: wait_timeout,
                                               auto_delete: true, link: self)
       end
 
@@ -56,6 +66,8 @@ module Async
       def queue_name = @consumer.queue_name
 
       def prefetch = @consumer.prefetch
+      def no_connection = @consumer.no_connection
+      def wait_timeout = @consumer.wait_timeout
       def consumer_tag = @consumer.consumer_tag
       def running? = @consumer.running?
       def closed? = @closed

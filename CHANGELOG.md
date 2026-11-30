@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `Async::RabbitMQ`: `no_connection: :raise` on consumers too (`Consumer`, `ManagedConsumer`,
+  `TransientConsumer`): making one, `bind`, `unbind` and starting `each` raise at once while
+  there is no connection. A consumer already running is unaffected. And `wait_timeout:` on
+  publishers and consumers, with the default `no_connection: :wait`, waits that many seconds for
+  a connection before raising. What is raised is the new `NoConnectionError`, a `ConnectionError`;
+  a publisher with `no_connection: :raise` used to raise a plain `ConnectionError`.
 - `Async::RabbitMQ`: `TransientConsumer`, for short-lived consumers such as a server-sent
   events stream. `client.transient_consumer` declares an exclusive, auto-delete queue the broker
   names, and takes no queue name. `each` runs once, and whatever ends it - `stop`, `break`, an

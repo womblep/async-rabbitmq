@@ -89,12 +89,18 @@ A write that fails part way counts as sent. With no confirms there is no one to 
 as a warning. `mandatory` and `resend` are refused: a return is only matched to its outcome
 through the confirm that follows it, and without confirms nothing is known to be unanswered.
 
-`no_connection: :raise`, with or without confirms, makes the wait for a channel raise
-`ConnectionError` when the client is not connected, as Bunny does. When the client is connected
+`no_connection: :raise`, or a `wait_timeout` with the default `:wait`, gives the wait for a
+channel a deadline (`NoConnection::Deadline`, now for `:raise`); past it, with the client not
+connected, it raises `NoConnectionError`, a `ConnectionError`. When the client is connected
 and only the channel is missing (the broker closed it and the keeper is opening another) it
 waits, looking at the client again every 100 ms in case the connection goes meanwhile. A lost
 connection also fails the outcomes not yet written, which would otherwise wait for the next
-channel. `resend` is refused with it, since resending is waiting for the next connection.
+channel. `resend` is refused with either, since resending is waiting for the next connection.
+
+Consumers take the same two options. `Client#open_channel` and `Client#connection` accept the
+deadline, and a consumer passes one for what the application asks of it directly: being made,
+`bind`, `unbind` and the subscribe that starts `each`. The subscribe after a lost connection or a
+cancel passes none, because `on_connection_loss` and `on_cancel` govern those.
 
 **Consumer.** Deliveries are pushed onto a queue by the delegate and pulled off by `each`, in the
 caller's fiber. The broker's prefetch bounds the queue. A `Message` holds the channel it arrived
